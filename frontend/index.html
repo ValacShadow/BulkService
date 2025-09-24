@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Hospital Bulk Upload</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; }
+        .container { max-width: 800px; margin: 0 auto; }
+        .upload-area { 
+            border: 2px dashed #ccc; 
+            padding: 20px; 
+            text-align: center;
+            margin: 20px 0;
+        }
+        .progress { 
+            background: #f0f0f0; 
+            padding: 10px;
+            margin: 10px 0;
+            display: none;
+        }
+        .error { color: red; }
+        .success { color: green; }
+        .warning { color: orange; }
+        table { width: 100%; border-collapse: collapse; margin: 20px 0; }
+        th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+        .status-failed { background-color: #ffcccc; }
+        .status-created-and-activated { background-color: #ccffcc; }
+        .status-created-not-activated { background-color: #ffffcc; }
+        .status-pending { background-color: #f0f0f0; }
+        button { margin: 5px; padding: 5px 10px; cursor: pointer; }
+        .batch-actions { margin: 20px 0; }
+        .progress-bar {
+            width: 100%;
+            height: 20px;
+            background-color: #e0e0e0;
+            border-radius: 10px;
+            overflow: hidden;
+            margin-top: 10px;
+        }
+        .progress-bar-fill {
+            height: 100%;
+            background-color: #4CAF50;
+            border-radius: 10px;
+            transition: width 0.5s ease;
+            width: 0%;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Hospital Bulk Upload</h1>
+        
+        <div class="upload-area">
+            <input type="file" id="csvFile" accept=".csv" />
+            <button onclick="validateFile()">Validate</button>
+            <button onclick="uploadFile()">Upload & Process</button>
+        </div>
+        
+        <div id="validationResult"></div>
+        
+        <div class="progress" id="progress">
+            <h3>Processing Progress</h3>
+            <div id="progressInfo"></div>
+        </div>
+        
+        <div id="results"></div>
+    </div>
+
+    <script>
+        let currentBatchId = null;
+        let ws = null;
+        let wsRetryCount = 0;
+        const maxWsRetries = 5;
+        
+        async function validateFile() {
+            const file = document.getElementById('csvFile').files[0];
+            if (!file) {
+                alert('Please select a file');
+                return;
+            }
+            
+            const formData = new FormData();
+            formData.append('file', file);
+            
+            try {
+                const response = await fetch('/hospitals/validate', {
+                    method: 'POST',
+                    body: formData
+                });
+                
+                const result = await response.json();
+                const validationDiv = document.getElementById('validationResult');
+                
+                if (result.valid) {
+                    validationDiv.innerHTML = `<p class="success">✓ CSV is valid! ${result.total_rows} rows found.</p>`;
+                } else {
+                    let errorHtml = '<div class="error"><h3>Validation Errors:</h3><ul>';
+                    result.errors.forEach(error => {
+                        errorHtml += `<li>${error.row ? `Row ${error.row}: ` : ''}${error.error}</li>`;
+                    });
+                    errorHtml += '</ul></div>';
+                    validationDiv.innerHTML = errorHtml;
+                }
+            } catch (error) {
+                alert('Error validating file: ' + error.message);
+            }
+        }
+        
+        async function uploadFile() {
+            const file = document.getElementById('csvFile').files[0];
+            if (!file) {
+                alert('Please select a file');
+                return;
+            }
+            
+            const formData = new FormData();
+            formData.append('file', file);
+            
+            try {
+                const response = await fetch('/hospitals/bulk', {
+                    method: 'POST',
+                    body: formData
+                });
+                
+                const result = await response.json();
+                
+                if (response.ok) {
+                    currentBatchId = result.batch_id;
+                    document.getElementById('progress').style.display = 'block';
+                    
+                    if (result.status === 'already_exists') {
+                        document.getElementById('progressInfo').innerHTML = 
+                            `<p class="success">This CSV was already processed. Batch ID: ${result.batch_id}</p>`;
+                        loadBatchStatus(result.batch_id);
+                    } else {
+                        connectWebSocket(result.batch_id);
+                        document.getElementById('progressInfo').innerHTML = 
+                            `<p>Processing ${result.total_hospitals} hospitals...</p>
+                            <div class="progress-bar">
+                                <div class="progress-bar-fill" id="progressBar"></div>
+                            </div>`;
+                    }
+                } else {
+                    alert('Upload failed: ' + JSON.stringify(result.detail));
+                }
+            } catch (error) {
+                alert('Error uploading file: ' + error.message);
+            }
+        }
+        
+        function connectWebSocket(batchId) {
+            if (ws) ws.close();
+            
+            const wsUrl = `ws://${window.location.host}/ws/batches/${batchId}`;
+            ws = new WebSocket(wsUrl);
+            let pingInterval;
+            
+            ws.onopen = () => {
+                console.log('WebSocket connected');
+                wsRetryCount = 0;
+                
+                // Send ping every 30 seconds to keep connection alive
+                pingInterval = setInterval(() => {
+                    if (ws.readyState === WebSocket.OPEN) {
+                        ws.send('ping');
+                    }
+                }, 30000);
+            };
+            
+            ws.onmessage = (event) => {
+                const data = JSON.parse(event.data);
+                console.log('WebSocket message:', data);
+                
+                if (data.type === 'progress') {
+                    updateProgress(data);
+                    
+                    // If final update, load full status and close
+                    if (data.final) {
+                        console.log('Processing complete');
+                        loadBatchStatus(batchId);
+                        clearInterval(pingInterval);
+                        setTimeout(() => {
+                            if (ws) ws.close();
+                        }, 1000);
+                    }
+                }
+            };
+            
+            ws.onerror = (error) => {
+                console.error('WebSocket error:', error);
+                clearInterval(pingInterval);
+            };
+            
+            ws.onclose = () => {
+                console.log('WebSocket closed');
+                clearInterval(pingInterval);
+                
+                // Check if batch is still processing
+                checkBatchStatus(batchId);
+            };
+        }
+
+        async function checkBatchStatus(batchId) {
+            try {
+                const response = await fetch(`/batches/${batchId}`);
+                const batch = await response.json();
+                
+                if (batch.status === 'processing' || batch.status === 'pending') {
+                    // Still processing, reconnect WebSocket
+                    if (wsRetryCount < maxWsRetries) {
+                        wsRetryCount++;
+                        console.log(`Reconnecting WebSocket (${wsRetryCount}/${maxWsRetries})...`);
+                        setTimeout(() => connectWebSocket(batchId), 2000);
+                    }
+                } else {
+                    // Processing complete, load final status
+                    loadBatchStatus(batchId);
+                }
+            } catch (error) {
+                console.error('Error checking batch status:', error);
+            }
+        }
+        
+        // In the updateProgress function, add debugging:
+        function updateProgress(data) {
+            console.log('Update progress called with:', data);
+            
+            const progressDiv = document.getElementById('progressInfo');
+            let statusText = data.status.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+            
+            const percentage = data.total > 0 ? (data.processed / data.total * 100).toFixed(1) : 0;
+            console.log('Progress percentage:', percentage);
+            
+            progressDiv.innerHTML = `
+                <p>Status: ${statusText}</p>
+                <p>Progress: ${data.processed}/${data.total} hospitals processed (${percentage}%)</p>
+                <div class="progress-bar">
+                    <div class="progress-bar-fill" style="width: ${percentage}%;"></div>
+                </div>
+            `;
+        }
+        
+        async function loadBatchStatus(batchId) {
+            try {
+                const response = await fetch(`/batches/${batchId}`);
+                const batch = await response.json();
+                
+                let statusClass = '';
+                if (batch.status === 'completed') statusClass = 'success';
+                else if (batch.status === 'failed') statusClass = 'error';
+                else if (batch.status === 'partially_completed') statusClass = 'warning';
+                
+                let resultHtml = `
+                    <h2>Batch Results</h2>
+                    <p>Batch ID: ${batch.batch_id}</p>
+                    <p class="${statusClass}">Status: ${batch.status.replace(/_/g, ' ').toUpperCase()}</p>
+                    <p>Total: ${batch.total_hospitals}, Processed: ${batch.processed_hospitals}, Failed: ${batch.failed_hospitals}</p>
+                    <p>Batch Activated: ${batch.batch_activated ? '✓ Yes' : '✗ No'}</p>
+                    ${batch.processing_time_seconds ? `<p>Processing Time: ${batch.processing_time_seconds.toFixed(2)} seconds</p>` : ''}
+                    
+                    <div class="batch-actions">
+                `;
+                
+                // Add action buttons based on batch status
+                const hasUnprocessed = batch.hospitals.some(h => h.status === 'pending');
+                const hasFailed = batch.hospitals.some(h => h.status === 'failed');
+                const hasUnactivated = batch.hospitals.some(h => h.status === 'created_not_activated');
+                
+                if (hasUnprocessed || hasFailed) {
+                    resultHtml += `<button onclick="retryAllFailed('${batch.batch_id}')">
+                        ${hasUnprocessed ? 'Process Remaining' : 'Retry Failed'} Hospitals
+                    </button>`;
+                }
+                
+                if (hasUnactivated && !batch.batch_activated) {
+                    resultHtml += `<button onclick="activateBatch('${batch.batch_id}')">
+                        Activate Batch (${batch.hospitals.filter(h => h.status === 'created_not_activated').length} hospitals)
+                    </button>`;
+                }
+                
+                resultHtml += `</div><table>
+                    <thead>
+                        <tr>
+                            <th>Row</th>
+                            <th>Hospital ID</th>
+                            <th>Name</th>
+                            <th>Status</th>
+                            <th>Error</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                `;
+                
+                batch.hospitals.forEach(hospital => {
+                    const statusClass = `status-${hospital.status.replace(/_/g, '-')}`;
+                    const statusDisplay = hospital.status.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+                    
+                    resultHtml += `
+                        <tr class="${statusClass}">
+                            <td>${hospital.row}</td>
+                            <td>${hospital.hospital_id || '-'}</td>
+                            <td>${hospital.name}</td>
+                            <td>${statusDisplay}</td>
+                            <td>${hospital.error_message || '-'}</td>
+                        </tr>
+                    `;
+                });
+                
+                resultHtml += '</tbody></table>';
+                
+                document.getElementById('results').innerHTML = resultHtml;
+                
+            } catch (error) {
+                console.error('Error loading batch status:', error);
+                document.getElementById('results').innerHTML = 
+                    '<p class="error">Error loading batch status. Please refresh the page.</p>';
+            }
+        }
+        
+        async function retryAllFailed(batchId) {
+            try {
+                const response = await fetch(`/batches/${batchId}/retry`, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({})
+                });
+                
+                if (response.ok) {
+                    connectWebSocket(batchId);
+                    document.getElementById('progress').style.display = 'block';
+                    document.getElementById('progressInfo').innerHTML = 
+                        `<p>Processing remaining hospitals...</p>
+                        <div class="progress-bar">
+                            <div class="progress-bar-fill" id="progressBar"></div>
+                        </div>`;
+                } else {
+                    const error = await response.json();
+                    alert('Failed to retry: ' + (error.detail || 'Unknown error'));
+                }
+            } catch (error) {
+                alert('Error: ' + error.message);
+            }
+        }
+        
+        async function activateBatch(batchId) {
+            try {
+                const response = await fetch(`/batches/${batchId}/activate`, {
+                    method: 'POST'
+                });
+                
+                const result = await response.json();
+                
+                if (response.ok && result.success) {
+                    alert(result.message);
+                    // Reload batch status to show updated activation status
+                    await loadBatchStatus(batchId);
+                } else {
+                    alert(result.message || 'Failed to activate batch');
+                }
+            } catch (error) {
+                alert('Error activating batch: ' + error.message);
+            }
+        }
+        
+        // Periodically refresh batch status if still processing
+        setInterval(() => {
+            if (currentBatchId && document.getElementById('progress').style.display === 'block') {
+                const progressInfo = document.getElementById('progressInfo').textContent;
+                if (progressInfo.includes('Processing') && (!ws || ws.readyState !== WebSocket.OPEN)) {
+                    loadBatchStatus(currentBatchId);
+                }
+            }
+        }, 5000);
+    </script>
+</body>
+</html>
